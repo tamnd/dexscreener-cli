@@ -9,72 +9,72 @@ import (
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes dexscreener as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go registers dexscreener as a kit Domain so a blank import in a
+// multi-domain host (ant) enables the driver:
 //
 //	import _ "github.com/tamnd/dexscreener-cli/dexscreener"
 //
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// dexscreener:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone dexscreener binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// The Domain also builds the standalone dexscreener binary via NewApp.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the dexscreener driver. It carries no state; the per-run client is
+// Domain is the DEXScreener driver. It carries no state; the per-run client is
 // built by the factory Register hands kit.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme and the identity the single-site binary inherits.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "dexscreener",
-		Hosts:  []string{Host},
+		Hosts:  []string{Host, "dexscreener.com"},
 		Identity: kit.Identity{
 			Binary: "dexscreener",
-			Short:  "A command line for dexscreener.",
-			Long: `A command line for dexscreener.
+			Short:  "Query DEX token pair data from DEXScreener",
+			Long: `Query DEX token pair data from DEXScreener.
 
-dexscreener reads public dexscreener data over plain HTTPS, shapes it into
+dexscreener reads public DEXScreener API data over plain HTTPS, shapes it into
 clean records, and prints output that pipes into the rest of your tools. No API
 key, nothing to run alongside it.`,
-			Site: Host,
+			Site: "dexscreener.com",
 			Repo: "https://github.com/tamnd/dexscreener-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and the three DEXScreener operations onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `dexscreener page` and
-	// `ant get dexscreener://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "search",
+		Group:   "query",
+		Summary: "Search token pairs by name, symbol, or address",
+		Args:    []kit.Arg{{Name: "query", Help: "token name, symbol, or address"}},
+	}, searchPairs)
 
-	// List op: members of a page, the home of `dexscreener links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// dexscreener://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "tokens",
+		Group:   "query",
+		Summary: "List pairs for a token contract address",
+		Args:    []kit.Arg{{Name: "address", Help: "token contract address"}},
+	}, tokenPairs)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:     "pairs",
+		Group:    "query",
+		Single:   true,
+		Resolver: true,
+		URIType:  "pair",
+		Summary:  "Get pair detail by chain and pair address",
+		Args: []kit.Arg{
+			{Name: "chain", Help: "chain ID (ethereum, bsc, polygon, etc.)"},
+			{Name: "address", Help: "pair contract address"},
+		},
+	}, getPair)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds a Client from the resolved kit Config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
-	if cfg.UserAgent != "" {
-		c.UserAgent = cfg.UserAgent
-	}
+	c := DefaultConfig()
 	if cfg.Rate > 0 {
 		c.Rate = cfg.Rate
 	}
@@ -82,45 +82,42 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	if cfg.UserAgent != "" {
+		c.UserAgent = cfg.UserAgent
+	}
+	return NewClient(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
-}
-
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type searchInput struct {
+	Query  string  `kit:"arg" help:"token name, symbol, or address"`
 	Limit  int     `kit:"flag,inherit" help:"max results"`
 	Client *Client `kit:"inject"`
 }
 
-// --- handlers ---
-
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
-	}
-	return emit(p)
+type tokensInput struct {
+	Address string  `kit:"arg" help:"token contract address"`
+	Limit   int     `kit:"flag,inherit" help:"max results"`
+	Client  *Client `kit:"inject"`
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+type pairsInput struct {
+	Chain   string  `kit:"arg" help:"chain ID (ethereum, bsc, polygon, etc.)"`
+	Address string  `kit:"arg" help:"pair contract address"`
+	Client  *Client `kit:"inject"`
+}
+
+// --- handlers ---
+
+func searchPairs(ctx context.Context, in searchInput, emit func(Pair) error) error {
+	pairs, err := in.Client.Search(ctx, in.Query, in.Limit)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	for _, p := range pages {
+	for _, p := range pairs {
 		if err := emit(p); err != nil {
 			return err
 		}
@@ -128,46 +125,59 @@ func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full dexscreener.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized dexscreener reference: %q", input)
+func tokenPairs(ctx context.Context, in tokensInput, emit func(Pair) error) error {
+	pairs, err := in.Client.GetTokenPairs(ctx, in.Address, in.Limit)
+	if err != nil {
+		return err
 	}
-	return "page", id, nil
+	for _, p := range pairs {
+		if err := emit(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+func getPair(ctx context.Context, in pairsInput, emit func(*Pair) error) error {
+	pair, err := in.Client.GetPair(ctx, in.Chain, in.Address)
+	if err != nil {
+		return err
+	}
+	return emit(pair)
+}
+
+// --- Resolver ---
+
+// Classify turns any accepted input into the canonical (uriType, id).
+// - "0x..." address → ("address", addr)
+// - "chain/0x..." → ("pair", "chain/addr")
+// - anything else → ("query", input)
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("dexscreener: empty input")
+	}
+	// chain/0x... format
+	if parts := strings.SplitN(input, "/", 2); len(parts) == 2 && strings.HasPrefix(parts[1], "0x") {
+		return "pair", input, nil
+	}
+	// bare 0x address
+	if strings.HasPrefix(input, "0x") {
+		return "address", input, nil
+	}
+	return "query", input, nil
+}
+
+// Locate returns the canonical DEXScreener URL for a (uriType, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "pair":
+		return "https://dexscreener.com/" + id, nil
+	case "address":
+		return "https://dexscreener.com/ethereum/" + id, nil
+	case "query":
+		return "https://dexscreener.com/search?q=" + url.QueryEscape(id), nil
+	default:
 		return "", errs.Usage("dexscreener has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
-}
-
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
 }
